@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rummage</title>
+<link rel="icon" type="image/png" sizes="64x64" href="icon-64.png">
+<link rel="apple-touch-icon" sizes="192x192" href="icon-192.png">
+<meta name="claude:search" content="Rummage: upload files, folders or zip archives, then find, edit and replace text across all of them, with regex support and a line preview. Download the changed files or a zip. A batch search and replace editor.">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root{color-scheme:light;--bg:#eef1f4;--panel:#fff;--ink:#17212b;--mut:#5b6875;--line:#cdd4dc;--acc:#1c5fd4;--on:#fff;--hit:#ffe27a;--add:#b9ecc6;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#10161d;--panel:#19222c;--ink:#e3e9ef;--mut:#96a4b2;--line:#303c49;--acc:#7aaeff;--on:#0c1520;--hit:#6e5a0c;--add:#1d5c31}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#10161d;--panel:#19222c;--ink:#e3e9ef;--mut:#96a4b2;--line:#303c49;--acc:#7aaeff;--on:#0c1520;--hit:#6e5a0c;--add:#1d5c31}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}body{margin:0;padding:14px;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+h1{font-size:1.3rem;margin:0 0 10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+button,.pick,input[type=text],textarea{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:5px;padding:7px 11px}
+button,.pick{cursor:pointer}button:disabled{opacity:.45;cursor:default}
+.main{background:var(--acc);color:var(--on);border-color:var(--acc)}
+.pick input{position:absolute;opacity:0;width:1px;height:1px}.pick:focus-within,:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+input[type=text]{flex:1 1 220px;min-width:0;font-family:ui-monospace,monospace}
+body.drag{outline:3px dashed var(--acc);outline-offset:-6px}
+.cols{display:grid;grid-template-columns:minmax(200px,300px) minmax(0,1fr);gap:10px}
+@media(max-width:700px){.cols{grid-template-columns:1fr}}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:6px;overflow:auto;max-height:65vh;min-height:140px}
+#list button{display:flex;gap:8px;width:100%;border:0;border-bottom:1px solid var(--line);border-radius:0;text-align:left}
+#list span:first-child{flex:1;overflow-wrap:anywhere}#list .sel{box-shadow:inset 4px 0 var(--acc)}
+pre,textarea{font:13px/1.55 ui-monospace,monospace}
+.hitline{display:block;width:100%;text-align:left;border:0;border-radius:0;font:13px/1.55 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+mark{background:var(--hit);color:inherit}ins{background:var(--add);text-decoration:none}
+textarea{width:100%;height:58vh;border:0;white-space:pre;display:block}
+p{margin:12px;color:var(--mut)}#status{margin:0 0 8px;min-height:1.4em}
+.ed{display:flex;flex-direction:column;overflow:hidden}.ed .row{margin:0;padding:6px;border-bottom:1px solid var(--line)}.ed .row span{flex:1;overflow-wrap:anywhere}
+textarea{height:56vh;line-height:20px;resize:vertical}textarea::selection{background:var(--hit);color:var(--ink)}
+#list .file{font-weight:600;background:var(--bg)}#list .hit span{font:12px/1.5 ui-monospace,monospace;white-space:pre-wrap}
+</style></head><body>
+<h1><img src="icon-64.png" alt="" width="28" height="28" style="vertical-align:-5px"> Rummage</h1>
+<div class="row">
+<label class="pick">Add files or zips<input type="file" id="files" multiple></label>
+<label class="pick">Add folder<input type="file" id="dir" webkitdirectory multiple></label>
+<button id="clear">Clear all</button>
+</div>
+<div class="row"><input type="text" id="find" placeholder="Find" aria-label="Find"><input type="text" id="rep" placeholder="Replace with" aria-label="Replace with"></div>
+<div class="row">
+<label><input type="checkbox" id="cs"> Match case</label>
+<label><input type="checkbox" id="ww"> Whole word</label>
+<label><input type="checkbox" id="rx"> Regex</label>
+<input type="text" id="filter" placeholder="Only paths containing, e.g. .js, src/" aria-label="Path filter">
+</div>
+<div class="row">
+<button class="main" id="all">Replace in all files</button>
+<button id="one">Replace in this file</button>
+<button id="undo">Undo replace</button>
+<button id="dl1">Download this file</button>
+<button id="dlz" class="main">Download with edits</button>
+<span id="saved" role="status"></span>
+</div>
+<p id="status" role="status">Add files, a folder or a zip, or drop them anywhere on the page.</p>
+<div class="cols"><div class="box" id="list"></div><div class="box" id="view"></div></div>
+<script>
+const BUILD_STAMP='2026-12-27 00:09:00';
+const $=id=>document.getElementById(id);
+let files=[],zips=[],sel=null,undo=[],dls=null,ready=false,timer,later,cur=-1;
+window.claude?.use?.('downloads').then(d=>dls=d);
+const el=(t,text,cls)=>{const e=document.createElement(t);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e};
+const say=t=>$('status').textContent=t;
+
+// autosave to this browser (IndexedDB)
+const db=new Promise((res,rej)=>{const r=indexedDB.open('find-replace',1);r.onupgradeneeded=()=>r.result.createObjectStore('s');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});
+db.catch(()=>{});
+const idb=async(mode,fn)=>{const d=await db;return new Promise((res,rej)=>{const t=d.transaction('s',mode),q=fn(t.objectStore('s'));t.oncomplete=()=>res(q.result);t.onerror=t.onabort=()=>rej(t.error)})};
+async function persist(){
+  clearTimeout(timer);if(!ready)return;
+  try{await idb('readwrite',o=>o.put({files,zips},'work'));$('saved').textContent=files.length?'All changes saved':''}
+  catch{$('saved').textContent='Autosave failed (storage blocked or full). Download to keep your edits.'}
+}
+const touch=()=>{$('saved').textContent='Saving';clearTimeout(timer);timer=setTimeout(persist,500)};
+
+const unique=(p,list)=>{let q=p,n=2;while(list.some(x=>x.path===q))q=p.replace(/(\.[^./]*)?$/,` (${n++})$1`);return q};
+async function add(path,blob,zip=null,entry=null){
+  const bytes=new Uint8Array(await blob.arrayBuffer());
+  let text=null,bom=false;
+  if(!bytes.includes(0))try{
+    text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+    if(text[0]==='\uFEFF'){bom=true;text=text.slice(1)}
+  }catch{text=null}
+  files.push({path,bytes,text,bom,changed:false,zip,entry});
+}
+async function load(items){
+  const failed=[];
+  for(const {path,file} of items){
+    say('Reading '+path);
+    try{
+      if(/\.zip$/i.test(path)){
+        const z=await JSZip.loadAsync(file),p=unique(path,zips),id=zips.push({path:p,blob:file})-1;
+        for(const e of Object.values(z.files))if(!e.dir)await add(p+'/'+e.name,await e.async('blob'),id,e.name);
+      }else await add(unique(path,files),file);
+    }catch{failed.push(path)}
+  }
+  files.sort((a,b)=>a.path.localeCompare(b.path));
+  render();touch();
+  if(failed.length)say('Could not read: '+failed.join(', ')+'. Password-protected or damaged zips are not supported.');
+}
+const picked=e=>{load([...e.target.files].map(f=>({path:f.webkitRelativePath||f.name,file:f}))).then(()=>e.target.value='')};
+$('files').onchange=$('dir').onchange=picked;
+
+async function walk(entry,out){
+  if(entry.isFile)out.push({path:entry.fullPath.slice(1),file:await new Promise((r,j)=>entry.file(r,j))});
+  else{const rd=entry.createReader();let batch;
+    do{batch=await new Promise((r,j)=>rd.readEntries(r,j));for(const c of batch)await walk(c,out)}while(batch.length)}
+}
+addEventListener('dragover',e=>{e.preventDefault();document.body.classList.add('drag')});
+addEventListener('dragleave',e=>{if(!e.relatedTarget)document.body.classList.remove('drag')});
+addEventListener('drop',async e=>{
+  e.preventDefault();document.body.classList.remove('drag');
+  if(!ready)return;
+  const entries=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry?.()).filter(Boolean),out=[];
+  if(entries.length)for(const x of entries)await walk(x,out);
+  else for(const f of e.dataTransfer.files)out.push({path:f.name,file:f});
+  load(out);
+});
+
+function pattern(){
+  let s=$('find').value;if(!s)return null;
+  if(!$('rx').checked)s=s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  if($('ww').checked)s=`(?<![\\p{L}\\p{N}_])(?:${s})(?![\\p{L}\\p{N}_])`;
+  let flags='gm'+($('cs').checked?'':'i');
+  // Unicode mode is only needed for whole-word matching
+  if($('ww').checked)flags+='u';
+  if($('ww').checked&&!$('rx').checked)s=s.replace(/\\-/g,'-');
+  return new RegExp(s,flags);
+}
+const shown=()=>{const q=$('filter').value.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
+  return files.filter(f=>!q.length||q.some(s=>f.path.toLowerCase().includes(s)))};
+const hits=(f,re)=>re&&f.text!=null?[...f.text.matchAll(re)]:[];
+const replaced=(text,re)=>{const r=$('rep').value.replace(/\r?\n/g,'\n');return $('rx').checked?text.replace(re,r):text.replace(re,()=>r)};
+
+function find(){try{return{re:pattern()}}catch(e){return{err:'Invalid regex: '+e.message}}}
+function render(){renderList();open(sel)}
+function renderList(){
+  const {re,err}=find(),vis=shown();let total=0,inFiles=0,drawn=0;
+  if(sel&&!files.includes(sel))sel=null;
+  const rows=[];
+  for(const f of vis){
+    const found=hits(f,re),n=found.length;total+=n;if(n)inFiles++;
+    if(re&&!n)continue;
+    const h=el('button',null,'file'+(f===sel?' sel':''));
+    h.append(el('span',(f.changed?'● ':'')+f.path),el('span',f.text==null?'binary':re?n:''));
+    h.onclick=()=>{open(f);renderList()};rows.push(h);
+    let line=1,pos=0;
+    found.slice(0,Math.max(0,1000-drawn)).forEach((m,i)=>{
+      line+=f.text.slice(pos,m.index).split('\n').length-1;pos=m.index;
+      const start=f.text.lastIndexOf('\n',m.index-1)+1,from=m.index?start:0;
+      let end=f.text.indexOf('\n',m.index+m[0].length);if(end<0)end=f.text.length;
+      const b=el('button',null,'hit'),t=el('span');
+      t.append(f.text.slice(Math.max(from,m.index-30),m.index),el('mark',m[0]));
+      if($('rep').value&&!$('rx').checked)t.append(el('ins',$('rep').value));
+      t.append(f.text.slice(m.index+m[0].length,Math.min(end,m.index+m[0].length+40)));
+      b.append(el('small',line),t);
+      b.onclick=()=>{open(f,i);renderList()};
+      if(f===sel&&i===cur)b.classList.add('sel');
+      rows.push(b);drawn++;
+    });
+  }
+  if(total>drawn)rows.push(el('p',`Showing the first ${drawn} of ${total} results. Narrow the search to see the rest.`));
+  $('list').replaceChildren(...rows);
+  $('all').disabled=!total;$('one').disabled=!hits(sel||{},re).length;
+  $('undo').disabled=!undo.length;$('dl1').disabled=!sel;$('dlz').disabled=!files.length;
+  if(files.length)say(err||(re?`${total} results in ${inFiles} of ${vis.length} files`:`${vis.length} files loaded, ${files.filter(f=>f.changed).length} changed`));
+  else say('Add files, a folder or a zip, or drop them anywhere on the page.');
+}
+function open(f,i=-1){
+  sel=f;cur=i;const v=$('view');v.className='box';v.replaceChildren();
+  if(!f)return v.append(el('p',files.length?'Choose a file or result to view and edit it.':'Nothing loaded yet.'));
+  if(f.text==null)return v.append(el('p','Binary or non-UTF-8 file. It is kept unchanged.'));
+  v.className='box ed';
+  const bar=el('div',null,'row'),prev=el('button','Previous'),next=el('button','Next'),t=el('textarea');
+  bar.append(el('span',f.path),prev,next);v.append(bar,t);
+  t.wrap='off';t.spellcheck=false;t.value=f.text;t.setAttribute('aria-label','Edit '+f.path);
+  const crlf=f.text.includes('\r\n');
+  t.oninput=()=>{f.text=crlf?t.value.replace(/\n/g,'\r\n'):t.value;f.changed=true;cur=-1;touch();clearTimeout(later);later=setTimeout(renderList,400)};
+  const step=d=>{const n=hits(f,find().re).length;if(n){open(f,cur<0?0:(cur+d+n)%n);renderList()}};
+  prev.onclick=()=>step(-1);next.onclick=()=>step(1);
+  const m=i<0?null:hits(f,find().re)[i];
+  if(!m)return;
+  const lf=x=>x.replace(/\r\n/g,'\n'),a=lf(f.text.slice(0,m.index)),len=lf(m[0]).length;
+  const before=a.split('\n');
+  t.focus({preventScroll:true});t.setSelectionRange(a.length,a.length+len);
+  t.scrollTop=(before.length-1)*20-t.clientHeight/2;
+  t.scrollLeft=before.at(-1).length*7.8-t.clientWidth/2;
+  if(innerWidth<=700)v.scrollIntoView();
+}
+function replaceIn(list){
+  const re=pattern();if(!re)return;
+  const step=[];let count=0;
+  for(const f of list){
+    const n=hits(f,re).length;if(!n)continue;
+    const next=replaced(f.text,re);if(next===f.text)continue;
+    step.push({f,text:f.text,changed:f.changed});f.text=next;f.changed=true;count+=n;
+  }
+  if(step.length)undo.push(step);
+  render();touch();say(`Replaced ${count} matches in ${step.length} files`);
+}
+$('all').onclick=()=>replaceIn(shown());
+$('one').onclick=()=>replaceIn([sel]);
+$('undo').onclick=()=>{for(const s of undo.pop()||[])Object.assign(s.f,{text:s.text,changed:s.changed});render();touch();say('Replace undone')};
+$('clear').onclick=()=>{files=[];zips=[];sel=null;undo=[];render();persist()};
+['find','filter','rep'].forEach(i=>$(i).oninput=renderList);
+['cs','ww','rx'].forEach(i=>$(i).onchange=renderList);
+
+const data=f=>!f.changed?new Blob([f.bytes]):new Blob([(f.bom?'\uFEFF':'')+f.text]);
+const pack=z=>z.generateAsync({type:'blob',compression:'DEFLATE',platform:'UNIX'});
+// rewrite only edited entries inside the original zip
+async function rebuild(id){
+  const changed=files.filter(f=>f.zip===id&&f.changed);
+  if(!changed.length)return zips[id].blob;
+  const z=await JSZip.loadAsync(zips[id].blob);
+  for(const f of changed){const e=z.files[f.entry];z.file(f.entry,data(f),{date:new Date(),comment:e.comment,unixPermissions:e.unixPermissions,dosPermissions:e.dosPermissions,createFolders:false})}
+  return pack(z);
+}
+async function save(filename,blob){
+  try{
+    if(dls)await dls.save({filename,data:blob});
+    else{const a=el('a');a.href=URL.createObjectURL(blob);a.download=filename;a.click()}
+    say('Saved '+filename);
+  }catch(e){say(`Could not save ${filename}: ${e.message||e.code}. Try "Download all as zip".`)}
+}
+$('dl1').onclick=()=>save(sel.path.split('/').pop(),data(sel));
+$('dlz').onclick=async()=>{
+  say('Preparing download');
+  const loose=files.filter(f=>f.zip===null),base=p=>p.split('/').pop();
+  if(!loose.length&&zips.length===1)return save(base(zips[0].path),await rebuild(0));
+  if(!zips.length&&loose.length===1&&!loose[0].path.includes('/'))return save(loose[0].path,data(loose[0]));
+  const z=new JSZip();
+  for(const f of loose)z.file(f.path,data(f));
+  for(let i=0;i<zips.length;i++)z.file(zips[i].path,await rebuild(i));
+  const roots=new Set([...loose,...zips].map(x=>x.path.includes('/')?x.path.split('/')[0]:''));
+  const root=roots.size===1&&[...roots][0];
+  save((root||'edited-files')+'.zip',await pack(z));
+};
+addEventListener('visibilitychange',()=>{if(document.hidden&&ready)persist()});
+say('Restoring your last session');
+idb('readonly',o=>o.get('work')).then(w=>{if(w){files=w.files;zips=w.zips}}).catch(()=>{$('saved').textContent='Autosave is unavailable in this browser.'}).finally(()=>{ready=true;document.querySelectorAll('input[type=file]').forEach(x=>x.disabled=false);render()});
+document.querySelectorAll('input[type=file]').forEach(x=>x.disabled=true);
+</script></body></html>
